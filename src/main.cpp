@@ -521,7 +521,7 @@ bool InterfaceOverlay::touchBegan(cocos2d::CCTouch* touch,cocos2d::CCEvent*) {
         if (!bounds.containsPoint(world)) continue;
         selectedKey=it->key;draggingKey=it->key;
         auto local=node->getParent()->convertToNodeSpace(world);
-        dragOffset={node->getPositionX()-local.x,node->getPositionY()-local.y};
+        dragOffset.x=node->getPositionX()-local.x;dragOffset.y=node->getPositionY()-local.y;
         paint();return true;
     }
     return false;
