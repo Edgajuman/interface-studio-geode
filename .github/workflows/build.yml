@@ -1,0 +1,59 @@
+name: Build Interface Studio
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interface-studio-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows x64 · GD 2.2091 / Geode 6
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: geode-sdk/build-geode-mod@dce36b35e1c3d9d8af92347760b12eba3caf4004
+        id: modern
+        with:
+          target: Win64
+          sdk: given
+          cli: v4.0.2
+          bindings-ref: 852b995a37da424a81027a0db76e8771d7af65f1
+          configure-args: -DSKIP_BUILDING_CODEGEN=OFF
+          use-lto: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: interface-studio-win-gd-2.2091-geode-6
+          path: ${{ steps.modern.outputs.build-output }}/akiomae.interface-studio.geode
+          if-no-files-found: error
+
+  windows-legacy:
+    name: Windows x64 · GD 2.2081 / Geode 5
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: node tools/prepare-target.cjs 2.2081
+      - uses: geode-sdk/build-geode-mod@dce36b35e1c3d9d8af92347760b12eba3caf4004
+        id: legacy
+        with:
+          target: Win64
+          sdk: given
+          cli: v4.0.2
+          bindings-ref: 6ff67eb08fcd8e48fa2594086a7319b3a1bef031
+          configure-args: -DSKIP_BUILDING_CODEGEN=OFF
+          use-lto: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: interface-studio-win-gd-2.2081-geode-5
+          path: ${{ steps.legacy.outputs.build-output }}/akiomae.interface-studio.geode
+          if-no-files-found: error
+

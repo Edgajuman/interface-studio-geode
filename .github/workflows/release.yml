@@ -1,0 +1,72 @@
+name: Release Interface Studio
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build-modern:
+    name: Build GD 2.2091 / Geode 6
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: geode-sdk/build-geode-mod@dce36b35e1c3d9d8af92347760b12eba3caf4004
+        id: build
+        with:
+          target: Win64
+          sdk: given
+          cli: v4.0.2
+          bindings-ref: 852b995a37da424a81027a0db76e8771d7af65f1
+          configure-args: -DSKIP_BUILDING_CODEGEN=OFF
+          use-lto: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: geode-win-gd-2.2091
+          path: ${{ steps.build.outputs.build-output }}/akiomae.interface-studio.geode
+          if-no-files-found: error
+
+  build-legacy:
+    name: Build GD 2.2081 / Geode 5
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: node tools/prepare-target.cjs 2.2081
+      - uses: geode-sdk/build-geode-mod@dce36b35e1c3d9d8af92347760b12eba3caf4004
+        id: build
+        with:
+          target: Win64
+          sdk: given
+          cli: v4.0.2
+          bindings-ref: 6ff67eb08fcd8e48fa2594086a7319b3a1bef031
+          configure-args: -DSKIP_BUILDING_CODEGEN=OFF
+          use-lto: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: geode-win-gd-2.2081
+          path: ${{ steps.build.outputs.build-output }}/akiomae.interface-studio.geode
+          if-no-files-found: error
+
+  publish:
+    name: Publish both packages
+    needs: [build-modern, build-legacy]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: packages
+          merge-multiple: false
+      - name: Prepare release files
+        run: |
+          mkdir -p release
+          cp packages/geode-win-gd-2.2091/akiomae.interface-studio.geode release/akiomae.interface-studio-gd-2.2091-geode-6.geode
+          cp packages/geode-win-gd-2.2081/akiomae.interface-studio.geode release/akiomae.interface-studio-gd-2.2081-geode-5.geode
+      - uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631
+        with:
+          files: release/*.geode
+          generate_release_notes: true
+

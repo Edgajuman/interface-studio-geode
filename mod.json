@@ -1,0 +1,41 @@
+{
+  "geode": "6.1.0",
+  "gd": { "win": "2.2091" },
+  "id": "akiomae.interface-studio",
+  "name": "Interface Studio",
+  "version": "v1.0.0",
+  "developer": "Akiomae",
+  "description": "Move and pulse Geometry Dash interface controls, then save and reuse screen layouts.",
+  "links": {
+    "source": "https://github.com/Edgajuman/interface-studio-geode",
+    "homepage": "https://edgabot.akiomae.xyz/"
+  },
+  "tags": ["interface", "utility", "customization"],
+  "dependencies": { "geode.node-ids": ">=v1.23.3" },
+  "settings": {
+    "open-editor": {
+      "name": "Toggle interface editor",
+      "description": "Enter drag mode on the current screen. Click a control to select it, then drag to move it.",
+      "type": "keybind",
+      "default": "Ctrl+Q"
+    },
+    "pulse-strength": {
+      "name": "Pulse strength (%)",
+      "description": "Maximum scale response for controls marked to pulse.",
+      "type": "int",
+      "min": 0,
+      "max": 200,
+      "default": 100,
+      "control": { "slider": true }
+    },
+    "pulse-sensitivity": {
+      "name": "Pulse sensitivity (%)",
+      "description": "How strongly audio peaks trigger the visual pulse.",
+      "type": "int",
+      "min": 10,
+      "max": 100,
+      "default": 65,
+      "control": { "slider": true }
+    }
+  }
+}

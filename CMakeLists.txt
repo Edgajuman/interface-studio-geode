@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.21)
+project(InterfaceStudio VERSION 1.0.0 LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+
+if (NOT DEFINED ENV{GEODE_SDK})
+    message(FATAL_ERROR "Set GEODE_SDK or build with the GitHub Actions workflow.")
+endif()
+if (NOT WIN32)
+    message(FATAL_ERROR "Interface Studio currently targets Windows Geometry Dash.")
+endif()
+
+add_library(InterfaceStudio SHARED src/main.cpp)
+target_compile_definitions(InterfaceStudio PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(InterfaceStudio ole32 uuid)
+add_subdirectory("$ENV{GEODE_SDK}" "${CMAKE_CURRENT_BINARY_DIR}/geode")
+setup_geode_mod(InterfaceStudio)
