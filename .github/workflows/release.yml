@@ -56,7 +56,7 @@ jobs:
     needs: [build-modern, build-legacy]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           path: packages
           merge-multiple: false
