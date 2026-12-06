@@ -5,6 +5,7 @@
 #include <Geode/binding/LevelEditorLayer.hpp>
 #include <Geode/binding/MenuLayer.hpp>
 #include <Geode/binding/PauseLayer.hpp>
+#include <Geode/cocos/touch_dispatcher/CCTouchDispatcher.h>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <audiopolicy.h>
@@ -191,7 +192,8 @@ public:
     }
     static void saveScreen(std::string const& name,std::vector<LayoutItem> const& items) {
         auto root=data();
-        auto all=root.get("screens").unwrapOr(matjson::Value::object());
+        auto all=matjson::Value::object();
+        if (auto stored=root.get("screens");stored.isOk()) all=stored.unwrap();
         all[name]=encode(items);root["screens"]=all;
         Mod::get()->setSavedValue("interface-data-v1",root);
     }
@@ -205,7 +207,7 @@ public:
             SavedTemplate item;
             item.name=row.get<std::string>("name").unwrapOrDefault();
             item.screen=row.get<std::string>("screen").unwrapOrDefault();
-            item.items=decode(row.get("items").unwrapOrDefault());
+            item.items=decode(row["items"]);
             if (!item.name.empty() && !item.items.empty()) result.push_back(std::move(item));
         }
         return result;
@@ -268,16 +270,16 @@ public:
     }
 };
 
-class InterfaceOverlay final : public CCNode {
+class InterfaceOverlay final : public cocos2d::CCNode, public cocos2d::CCTouchDelegate {
     struct Target {
         std::string key;
-        WeakRef<CCNode> node;
+        WeakRef<cocos2d::CCNode> node;
         CCPoint original{};
         float originalX=1.f,originalY=1.f,lastX=1.f,lastY=1.f;
         bool pulse=false,managed=false,title=false;
     };
     InterfaceController* controller=nullptr;
-    WeakRef<CCNode> scene;
+    WeakRef<cocos2d::CCNode> scene;
     std::vector<Target> targets;
     CCDrawNode* marks=nullptr;
     CCMenu* toolbar=nullptr;
@@ -286,24 +288,19 @@ class InterfaceOverlay final : public CCNode {
     std::string selectedKey;
     std::string draggingKey;
     CCPoint dragOffset{};
-    CCEventListenerTouchOneByOne* touchListener=nullptr;
     BeatPulse beat;
     OutputMeter meter;
     float scanClock=0.f,meterClock=.5f,quietClock=0.f,signal=0.f;
     bool editing=false;
 
-    static std::string screenOf(CCNode* root);
-    static bool titleSprite(CCNode* node) {
+    static std::string screenOf(cocos2d::CCNode* root);
+    static bool titleSprite(cocos2d::CCNode* node) {
         auto sprite=typeinfo_cast<CCSprite*>(node);
         if (!sprite) return false;
         auto frame=CCSpriteFrameCache::sharedSpriteFrameCache()->spriteFrameByName("GJ_logo_001.png");
         return frame && sprite->getTexture()==frame->getTexture() && sprite->getTextureRect().equals(frame->getRect());
     }
-    bool insideOverlay(CCNode* node) const {
-        for (auto parent=node;parent;parent=parent->getParent()) if (parent==this) return true;
-        return false;
-    }
-    static std::string pathKey(CCNode* root,CCNode* node) {
+    static std::string pathKey(cocos2d::CCNode* root,cocos2d::CCNode* node) {
         std::vector<std::string> parts;
         for (auto current=node;current && current!=root;current=current->getParent()) {
             auto parent=current->getParent();if (!parent) break;
@@ -318,27 +315,27 @@ class InterfaceOverlay final : public CCNode {
         for (auto const& part:parts) {out.push_back('/');out+=part;}
         return out;
     }
-    static void gather(CCNode* root,CCNode* node,std::vector<Target>& found) {
-        if (!node || !node->isVisible() || node->getOpacity()<24) return;
+    static void gather(cocos2d::CCNode* root,cocos2d::CCNode* node,std::vector<Target>& found) {
+        if (!node || !node->isVisible()) return;
         if (node->getID()=="akiomae.interface-studio/overlay") return;
         if (typeinfo_cast<CCMenuItem*>(node) || titleSprite(node)) {
             auto key=pathKey(root,node);
             if (!key.empty()) {
-                Target item;item.key=std::move(key);item.node=WeakRef<CCNode>(node);item.title=titleSprite(node);
+                Target item;item.key=std::move(key);item.node=WeakRef<cocos2d::CCNode>(node);item.title=titleSprite(node);
                 found.push_back(std::move(item));
             }
         }
         auto children=node->getChildren();
         for (unsigned i=0;children && i<children->count();++i)
-            if (auto child=typeinfo_cast<CCNode*>(children->objectAtIndex(i))) gather(root,child,found);
+            if (auto child=typeinfo_cast<cocos2d::CCNode*>(children->objectAtIndex(i))) gather(root,child,found);
     }
     void buildToolbar();
     void scan();
     void paint();
-    bool touchBegan(CCTouch*,CCEvent*);
-    void touchMoved(CCTouch*,CCEvent*);
-    void touchEnded(CCTouch*,CCEvent*);
-    void touchCancelled(CCTouch*,CCEvent*) { touchEnded(nullptr,nullptr); }
+    bool touchBegan(cocos2d::CCTouch*,cocos2d::CCEvent*);
+    void touchMoved(cocos2d::CCTouch*,cocos2d::CCEvent*);
+    void touchEnded(cocos2d::CCTouch*,cocos2d::CCEvent*);
+    void touchCancelled(cocos2d::CCTouch*,cocos2d::CCEvent*) { touchEnded(nullptr,nullptr); }
     Target* find(std::string const& key) {
         auto found=std::ranges::find_if(targets,[&](auto const& item){return item.key==key;});
         return found==targets.end()?nullptr:&*found;
@@ -348,7 +345,19 @@ class InterfaceOverlay final : public CCNode {
         return sprite?CCMenuItemSpriteExtra::create(sprite,target,callback):nullptr;
     }
 public:
-    bool init(InterfaceController* owner,CCNode* root);
+    void onEnter() override {
+        cocos2d::CCNode::onEnter();
+        cocos2d::CCTouchDispatcher::get()->addTargetedDelegate(this,-500,true);
+    }
+    void onExit() override {
+        cocos2d::CCTouchDispatcher::get()->removeDelegate(this);
+        cocos2d::CCNode::onExit();
+    }
+    bool ccTouchBegan(cocos2d::CCTouch* touch,cocos2d::CCEvent* event) override {return touchBegan(touch,event);}
+    void ccTouchMoved(cocos2d::CCTouch* touch,cocos2d::CCEvent* event) override {touchMoved(touch,event);}
+    void ccTouchEnded(cocos2d::CCTouch* touch,cocos2d::CCEvent* event) override {touchEnded(touch,event);}
+    void ccTouchCancelled(cocos2d::CCTouch* touch,cocos2d::CCEvent* event) override {touchCancelled(touch,event);}
+    bool init(InterfaceController* owner,cocos2d::CCNode* root);
     void update(float dt);
     void setEditing(bool value) {
         editing=value;selectedKey.clear();draggingKey.clear();
@@ -370,16 +379,16 @@ public:
     std::string const& screen() const {return screenName;}
 };
 
-class InterfaceController final : public CCNode {
+class InterfaceController final : public cocos2d::CCNode {
     static inline InterfaceController* instance=nullptr;
-    WeakRef<CCNode> currentScene;
+    WeakRef<cocos2d::CCNode> currentScene;
     WeakRef<InterfaceOverlay> overlay;
     void attach() {
         auto current=CCDirector::sharedDirector()->getRunningScene();
         auto old=currentScene.lock();
         if (!current || old.data()==current) return;
         if (auto previous=overlay.lock();previous.data()) previous->removeFromParentAndCleanup(true);
-        currentScene=WeakRef<CCNode>(current);
+        currentScene=WeakRef<cocos2d::CCNode>(current);
         auto child=new InterfaceOverlay;
         if (!child->init(this,current)) {delete child;return;}
         current->addChild(child,1000000);
@@ -408,9 +417,9 @@ public:
     InterfaceOverlay* current() {auto value=overlay.lock();return value.data();}
 };
 
-std::string InterfaceOverlay::screenOf(CCNode* root) {
-    std::function<std::string(CCNode*)> visit;
-    visit=[&](CCNode* node) -> std::string {
+std::string InterfaceOverlay::screenOf(cocos2d::CCNode* root) {
+    std::function<std::string(cocos2d::CCNode*)> visit;
+    visit=[&](cocos2d::CCNode* node) -> std::string {
         if (!node) return {};
         if (typeinfo_cast<MenuLayer*>(node)) return "main-menu";
         if (typeinfo_cast<PauseLayer*>(node)) return "game-pause";
@@ -418,26 +427,19 @@ std::string InterfaceOverlay::screenOf(CCNode* root) {
         if (typeinfo_cast<LevelEditorLayer*>(node)) return "level-editor";
         auto children=node->getChildren();
         for (unsigned i=0;children && i<children->count();++i)
-            if (auto child=typeinfo_cast<CCNode*>(children->objectAtIndex(i))) if (auto found=visit(child);!found.empty()) return found;
+            if (auto child=typeinfo_cast<cocos2d::CCNode*>(children->objectAtIndex(i))) if (auto found=visit(child);!found.empty()) return found;
         return {};
     };
     if (auto known=visit(root);!known.empty()) return known;
     return "scene-layout";
 }
 
-bool InterfaceOverlay::init(InterfaceController* owner,CCNode* root) {
-    if (!CCNode::init()) return false;
-    controller=owner;scene=WeakRef<CCNode>(root);setID("akiomae.interface-studio/overlay");
+bool InterfaceOverlay::init(InterfaceController* owner,cocos2d::CCNode* root) {
+    if (!cocos2d::CCNode::init()) return false;
+    controller=owner;scene=WeakRef<cocos2d::CCNode>(root);setID("akiomae.interface-studio/overlay");
     setContentSize(CCDirector::sharedDirector()->getWinSize());
     marks=CCDrawNode::create();addChild(marks,100);
     buildToolbar();
-    touchListener=CCEventListenerTouchOneByOne::create();
-    touchListener->setSwallowTouches(true);
-    touchListener->onTouchBegan=[this](CCTouch* touch,CCEvent* event){return touchBegan(touch,event);};
-    touchListener->onTouchMoved=[this](CCTouch* touch,CCEvent* event){touchMoved(touch,event);};
-    touchListener->onTouchEnded=[this](CCTouch* touch,CCEvent* event){touchEnded(touch,event);};
-    touchListener->onTouchCancelled=[this](CCTouch* touch,CCEvent* event){touchCancelled(touch,event);};
-    CCDirector::sharedDirector()->getEventDispatcher()->addEventListenerWithSceneGraphPriority(touchListener,this);
     screenName=screenOf(root);scan();schedule(schedule_selector(InterfaceOverlay::update),1.f/30.f);
     return true;
 }
@@ -455,7 +457,7 @@ void InterfaceOverlay::buildToolbar() {
     add("Listo",.89f,menu_selector(InterfaceOverlay::finishTap));
     toolbar->setVisible(false);
     stateLabel=CCLabelTTF::create("INTERFACE STUDIO","Arial",9.f);
-    if (stateLabel) {stateLabel->setAnchorPoint({0,1});stateLabel->setPosition({15,size.height-42});stateLabel->setColor({0.76f,0.65f,1.f});addChild(stateLabel,201);stateLabel->setVisible(false);}
+    if (stateLabel) {stateLabel->setAnchorPoint({0,1});stateLabel->setPosition({15,size.height-42});stateLabel->setColor({194,166,255});addChild(stateLabel,201);stateLabel->setVisible(false);}
 }
 
 void InterfaceOverlay::scan() {
@@ -505,7 +507,7 @@ void InterfaceOverlay::paint() {
     }
 }
 
-bool InterfaceOverlay::touchBegan(CCTouch* touch,CCEvent*) {
+bool InterfaceOverlay::touchBegan(cocos2d::CCTouch* touch,cocos2d::CCEvent*) {
     if (!editing || !touch || !scene.lock().data()) return false;
     auto world=touch->getLocation();
     auto size=CCDirector::sharedDirector()->getWinSize();
@@ -525,15 +527,15 @@ bool InterfaceOverlay::touchBegan(CCTouch* touch,CCEvent*) {
     return false;
 }
 
-void InterfaceOverlay::touchMoved(CCTouch* touch,CCEvent*) {
+void InterfaceOverlay::touchMoved(cocos2d::CCTouch* touch,cocos2d::CCEvent*) {
     if (draggingKey.empty() || !touch) return;
-    auto target=find(draggingKey);auto node=target?target->node.lock():Ref<CCNode>{};
+    auto target=find(draggingKey);auto node=target?target->node.lock():Ref<cocos2d::CCNode>{};
     if (!node.data() || !node->getParent()) return;
     auto local=node->getParent()->convertToNodeSpace(touch->getLocation());
     node->setPosition(local+dragOffset);target->managed=true;paint();
 }
 
-void InterfaceOverlay::touchEnded(CCTouch*,CCEvent*) {
+void InterfaceOverlay::touchEnded(cocos2d::CCTouch*,cocos2d::CCEvent*) {
     if (!draggingKey.empty()) persist();
     draggingKey.clear();
 }
@@ -649,7 +651,7 @@ void TemplatesPopup::saveTap(CCObject*) {
 }
 
 void TemplatesPopup::pickTap(CCObject* sender) {
-    auto at=page*rows.size()+std::size_t(static_cast<CCNode*>(sender)->getTag());
+    auto at=page*rows.size()+std::size_t(static_cast<cocos2d::CCNode*>(sender)->getTag());
     if (at>=entries.size()) return;
     picked=at;
     auto overlay=controller?controller->current():nullptr;
