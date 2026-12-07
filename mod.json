@@ -3,9 +3,9 @@
   "gd": { "win": "2.2091" },
   "id": "akiomae.interface-studio",
   "name": "Interface Studio",
-  "version": "v1.0.0",
+  "version": "v1.1.0",
   "developer": "Akiomae",
-  "description": "Move and pulse Geometry Dash interface controls, then save and reuse screen layouts.",
+  "description": "Move, resize, rotate and pulse Geometry Dash buttons and text. Save default layouts and reusable templates per screen.",
   "links": {
     "source": "https://github.com/Edgajuman/interface-studio-geode",
     "homepage": "https://edgabot.akiomae.xyz/"

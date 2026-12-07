@@ -2,9 +2,11 @@
 #include <Geode/binding/ButtonSprite.hpp>
 #include <Geode/binding/CCMenuItemSpriteExtra.hpp>
 #include <Geode/binding/EditorPauseLayer.hpp>
+#include <Geode/binding/EditorUI.hpp>
 #include <Geode/binding/LevelEditorLayer.hpp>
 #include <Geode/binding/MenuLayer.hpp>
 #include <Geode/binding/PauseLayer.hpp>
+#include <Geode/binding/PlayLayer.hpp>
 #include <Geode/cocos/touch_dispatcher/CCTouchDispatcher.h>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/TextInput.hpp>
@@ -14,17 +16,37 @@
 #include <windows.h>
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <memory>
 #include <ranges>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <typeinfo>
 #include <vector>
 
 using namespace geode::prelude;
 
 namespace interface_studio {
+static void plate(CCDrawNode* draw,float w,float h,ccColor4F fill,ccColor4F border) {
+    CCPoint shape[]={{0,5},{5,0},{w-5,0},{w,5},{w,h-5},{w-5,h},{5,h},{0,h-5}};
+    draw->drawPolygon(shape,8,fill,.5f,border);
+}
+
+static CCMenuItemSpriteExtra* chip(CCMenu* menu,CCObject* owner,SEL_MenuHandler callback,
+    char const* text,CCPoint point,float w,float h,CCLabelTTF** label=nullptr) {
+    auto body=CCNode::create();body->setContentSize({w,h});
+    auto background=CCDrawNode::create();body->addChild(background);
+    plate(background,w,h,ccc4f(.18f,.135f,.27f,1.f),ccc4f(.47f,.36f,.64f,1.f));
+    auto caption=CCLabelTTF::create(text,"Arial",9.f);
+    caption->setPosition({w*.5f,h*.5f});caption->setColor({239,231,255});
+    body->addChild(caption);
+    auto item=CCMenuItemSpriteExtra::create(body,owner,callback);
+    item->m_animationEnabled=false;item->setPosition(point);menu->addChild(item);
+    if (label) *label=caption;
+    return item;
+}
 
 struct AudioRelease {
     template<class T> void operator()(T* value) const { if (value) value->Release(); }
@@ -82,7 +104,7 @@ public:
                 AudioPtr<IMMDevice> device(item);collect(device.get(),found);
             }
         }
-        if (!found.empty()) meters=std::move(found);
+        meters=std::move(found);
     }
     float peak() {
         float result=0.f;
@@ -147,6 +169,8 @@ struct LayoutItem {
     std::string key;
     float x=0.f,y=0.f,sx=1.f,sy=1.f;
     bool pulse=false;
+    float rx=0.f,ry=0.f;
+    bool rotated=false;
 };
 struct SavedTemplate {
     std::string name,screen;
@@ -155,13 +179,21 @@ struct SavedTemplate {
 
 class DataStore {
     static matjson::Value data() {
-        return Mod::get()->getSavedValue<matjson::Value>("interface-data-v1",matjson::Value::object());
+        auto root=Mod::get()->getSavedValue<matjson::Value>("interface-data-v1",matjson::Value::object());
+        return root.isObject()?root:matjson::Value::object();
+    }
+    static bool write(matjson::Value const& root) {
+        auto mod=Mod::get();mod->setSavedValue("interface-data-v1",root);
+        if (mod->saveData().isOk()) return true;
+        log::warn("Interface Studio could not write its local layouts.");
+        return false;
     }
     static matjson::Value encode(std::vector<LayoutItem> const& items) {
         auto rows=matjson::Value::array();
         for (auto const& item:items) {
             auto row=matjson::Value::object();
             row["key"]=item.key;row["x"]=item.x;row["y"]=item.y;row["sx"]=item.sx;row["sy"]=item.sy;row["pulse"]=item.pulse;
+            if (item.rotated) {row["rx"]=item.rx;row["ry"]=item.ry;}
             rows.push(row);
         }
         return rows;
@@ -178,7 +210,11 @@ class DataStore {
             item.sx=static_cast<float>(row.get<double>("sx").unwrapOr(1.));
             item.sy=static_cast<float>(row.get<double>("sy").unwrapOr(1.));
             item.pulse=row.get<bool>("pulse").unwrapOr(false);
-            if (!item.key.empty() && std::isfinite(item.x) && std::isfinite(item.y) && std::isfinite(item.sx) && std::isfinite(item.sy))
+            item.rotated=row.contains("rx") && row.contains("ry");
+            item.rx=static_cast<float>(row.get<double>("rx").unwrapOrDefault());
+            item.ry=static_cast<float>(row.get<double>("ry").unwrapOrDefault());
+            if (!item.key.empty() && item.key.size()<1024 && std::isfinite(item.x) && std::isfinite(item.y) &&
+                std::isfinite(item.sx) && std::isfinite(item.sy) && std::isfinite(item.rx) && std::isfinite(item.ry))
                 result.push_back(std::move(item));
         }
         return result;
@@ -190,16 +226,17 @@ public:
         auto value=all.unwrap().get(name);
         return value.isOk()?decode(value.unwrap()):std::vector<LayoutItem>{};
     }
-    static void saveScreen(std::string const& name,std::vector<LayoutItem> const& items) {
+    static bool saveScreen(std::string const& name,std::vector<LayoutItem> const& items) {
         auto root=data();
         auto all=matjson::Value::object();
         if (auto stored=root.get("screens");stored.isOk()) all=stored.unwrap();
         all[name]=encode(items);root["screens"]=all;
-        Mod::get()->setSavedValue("interface-data-v1",root);
+        return write(root);
     }
     static std::vector<SavedTemplate> templates() {
         std::vector<SavedTemplate> result;
-        auto value=data().get("templates");
+        auto root=data();
+        auto value=root.get("templates");
         if (!value.isOk()) return result;
         auto rows=value.unwrap().asArray();
         if (!rows.isOk()) return result;
@@ -208,12 +245,11 @@ public:
             item.name=row.get<std::string>("name").unwrapOrDefault();
             item.screen=row.get<std::string>("screen").unwrapOrDefault();
             item.items=decode(row["items"]);
-            if (!item.name.empty() && !item.items.empty()) result.push_back(std::move(item));
+            if (!item.name.empty() && !item.screen.empty()) result.push_back(std::move(item));
         }
         return result;
     }
     static bool saveTemplate(std::string name,std::string const& screen,std::vector<LayoutItem> const& items) {
-        if (items.empty()) return false;
         auto notSpace=[](unsigned char value){return !std::isspace(value);};
         auto first=std::ranges::find_if(name,notSpace);
         auto last=std::ranges::find_if(name|std::views::reverse,notSpace).base();
@@ -230,8 +266,7 @@ public:
         for (auto const& item:all) {
             auto row=matjson::Value::object();row["name"]=item.name;row["screen"]=item.screen;row["items"]=encode(item.items);array.push(row);
         }
-        auto root=data();root["templates"]=array;Mod::get()->setSavedValue("interface-data-v1",root);
-        return true;
+        auto root=data();root["templates"]=array;return write(root);
     }
     static bool removeTemplate(std::string const& name,std::string const& screen) {
         auto all=templates();auto old=all.size();
@@ -239,7 +274,7 @@ public:
         if (all.size()==old) return false;
         auto array=matjson::Value::array();
         for (auto const& item:all) {auto row=matjson::Value::object();row["name"]=item.name;row["screen"]=item.screen;row["items"]=encode(item.items);array.push(row);}
-        auto root=data();root["templates"]=array;Mod::get()->setSavedValue("interface-data-v1",root);return true;
+        auto root=data();root["templates"]=array;return write(root);
     }
 };
 
@@ -262,11 +297,14 @@ class TemplatesPopup final : public Popup {
     void prevTap(CCObject*);
     void nextTap(CCObject*);
     void closeTap(CCObject* sender) { onClose(sender); }
+    void onExit() override;
 public:
-    static void open(InterfaceController* owner) {
+    static bool open(InterfaceController* owner) {
         auto popup=new TemplatesPopup;
-        if (!popup->init(owner)) {delete popup;return;}
+        if (!popup->init(owner)) {delete popup;return false;}
+        popup->setID("akiomae.interface-studio/templates");
         popup->autorelease();popup->show();
+        return true;
     }
 };
 
@@ -275,63 +313,91 @@ class InterfaceOverlay final : public cocos2d::CCNode, public cocos2d::CCTouchDe
         std::string key;
         WeakRef<cocos2d::CCNode> node;
         CCPoint original{};
-        float originalX=1.f,originalY=1.f,lastX=1.f,lastY=1.f;
-        bool pulse=false,managed=false,title=false;
+        float originalX=1.f,originalY=1.f,originalRX=0.f,originalRY=0.f;
+        bool text=false,title=false;
     };
     InterfaceController* controller=nullptr;
     WeakRef<cocos2d::CCNode> scene;
+    WeakRef<cocos2d::CCNode> scope;
     std::vector<Target> targets;
+    std::unordered_map<std::string,LayoutItem> layout;
     CCDrawNode* marks=nullptr;
     CCMenu* toolbar=nullptr;
     CCLabelTTF* stateLabel=nullptr;
+    CCNode* transformPanel=nullptr;
+    TextInput *width=nullptr,*height=nullptr,*angle=nullptr;
+    CCLabelTTF *pulseLabel=nullptr,*transformLabel=nullptr,*filterLabel=nullptr;
+    CCRect toolbarRect{},transformRect{};
     std::string screenName="screen";
     std::string selectedKey;
     std::string draggingKey;
     CCPoint dragOffset{};
     BeatPulse beat;
     OutputMeter meter;
-    float scanClock=0.f,meterClock=.5f,quietClock=0.f,signal=0.f;
-    bool editing=false;
+    float scanClock=0.f,refreshMeter=0.f;
+    bool editing=false,transforming=false,modal=false,dirty=false,fieldsChanged=false;
+    unsigned filter=0;
 
-    static std::string screenOf(cocos2d::CCNode* root);
+    static std::pair<CCNode*,std::string> resolve(cocos2d::CCNode* root);
     static bool titleSprite(cocos2d::CCNode* node) {
         auto sprite=typeinfo_cast<CCSprite*>(node);
         if (!sprite) return false;
         auto frame=CCSpriteFrameCache::sharedSpriteFrameCache()->spriteFrameByName("GJ_logo_001.png");
         return frame && sprite->getTexture()==frame->getTexture() && sprite->getTextureRect().equals(frame->getRect());
     }
-    static std::string pathKey(cocos2d::CCNode* root,cocos2d::CCNode* node) {
+    static std::string pathKey(cocos2d::CCNode* root,cocos2d::CCNode* node,bool legacy=false) {
         std::vector<std::string> parts;
         for (auto current=node;current && current!=root;current=current->getParent()) {
             auto parent=current->getParent();if (!parent) break;
-            int index=0;
-            auto children=parent->getChildren();
-            for (unsigned i=0;children && i<children->count();++i) if (children->objectAtIndex(i)==current) {index=static_cast<int>(i);break;}
+            unsigned index=0;
             auto id=current->getID();
-            parts.push_back(fmt::format("{}:{}",index,id.empty()?"_":id));
+            auto kind=std::string(typeid(*current).name());
+            auto children=parent->getChildren();
+            for (unsigned i=0;children && i<children->count();++i) {
+                auto sibling=typeinfo_cast<CCNode*>(children->objectAtIndex(i));
+                if (sibling==current) {if (legacy) index=i;break;}
+                if (!legacy && sibling && ((!id.empty() && sibling->getID()==id) ||
+                    (id.empty() && sibling->getID().empty() && typeid(*sibling)==typeid(*current)))) ++index;
+            }
+            parts.push_back(legacy?fmt::format("{}:{}",index,id.empty()?"_":id):
+                fmt::format("{}{}:{}:{}",id.empty()?'t':'i',id.empty()?kind.size():id.size(),id.empty()?kind:std::string(id),index));
         }
         std::ranges::reverse(parts);
         std::string out;
         for (auto const& part:parts) {out.push_back('/');out+=part;}
         return out;
     }
-    static void gather(cocos2d::CCNode* root,cocos2d::CCNode* node,std::vector<Target>& found) {
-        if (!node || !node->isVisible()) return;
-        if (node->getID()=="akiomae.interface-studio/overlay") return;
-        if (typeinfo_cast<CCMenuItem*>(node) || titleSprite(node)) {
+    static void gather(cocos2d::CCNode* root,cocos2d::CCNode* node,std::vector<Target>& found,unsigned depth=0) {
+        if (!node || !node->isVisible() || depth>18 || found.size()>=700) return;
+        if (node->getID().starts_with("akiomae.interface-studio/") || typeinfo_cast<CCTextInputNode*>(node)) return;
+        auto text=typeinfo_cast<CCLabelBMFont*>(node) || typeinfo_cast<CCLabelTTF*>(node) || typeinfo_cast<CCLabelAtlas*>(node);
+        auto title=!text && titleSprite(node);
+        if (typeinfo_cast<CCMenuItem*>(node) || text || title) {
             auto key=pathKey(root,node);
             if (!key.empty()) {
-                Target item;item.key=std::move(key);item.node=WeakRef<cocos2d::CCNode>(node);item.title=titleSprite(node);
+                Target item;item.key=std::move(key);item.node=WeakRef<cocos2d::CCNode>(node);item.title=title;item.text=text;
                 found.push_back(std::move(item));
             }
         }
         auto children=node->getChildren();
         for (unsigned i=0;children && i<children->count();++i)
-            if (auto child=typeinfo_cast<cocos2d::CCNode*>(children->objectAtIndex(i))) gather(root,child,found);
+            if (auto child=typeinfo_cast<cocos2d::CCNode*>(children->objectAtIndex(i))) gather(root,child,found,depth+1);
     }
     void buildToolbar();
     void scan();
     void paint();
+    bool visible(Target const& target) const {return filter==0 || (filter==1 && !target.text) || (filter==2 && target.text);}
+    static std::array<CCPoint,4> corners(CCNode* node);
+    static void restoreNode(Target const& item);
+    void render(Target const& item,float pulse=1.f);
+    LayoutItem& edit(Target const& item);
+    void buildTransform();
+    void syncToolbar();
+    void syncTransform();
+    void commitTransform();
+    void transformTap(CCObject*);
+    void resetSelectedTap(CCObject*);
+    void filterTap(CCObject*);
     bool touchBegan(cocos2d::CCTouch*,cocos2d::CCEvent*);
     void touchMoved(cocos2d::CCTouch*,cocos2d::CCEvent*);
     void touchEnded(cocos2d::CCTouch*,cocos2d::CCEvent*);
@@ -340,16 +406,15 @@ class InterfaceOverlay final : public cocos2d::CCNode, public cocos2d::CCTouchDe
         auto found=std::ranges::find_if(targets,[&](auto const& item){return item.key==key;});
         return found==targets.end()?nullptr:&*found;
     }
-    static CCMenuItemSpriteExtra* button(char const* title,CCObject* target,SEL_MenuHandler callback,float scale=.62f) {
-        auto sprite=ButtonSprite::create(title,"goldFont.fnt","GJ_button_04.png",scale);
-        return sprite?CCMenuItemSpriteExtra::create(sprite,target,callback):nullptr;
-    }
 public:
     void onEnter() override {
         cocos2d::CCNode::onEnter();
         cocos2d::CCTouchDispatcher::get()->addTargetedDelegate(this,-500,true);
     }
     void onExit() override {
+        if (editing) commitTransform();
+        if (dirty) persist();
+        for (auto const& target:targets) if (layout.contains(target.key)) restoreNode(target);
         cocos2d::CCTouchDispatcher::get()->removeDelegate(this);
         cocos2d::CCNode::onExit();
     }
@@ -360,9 +425,12 @@ public:
     bool init(InterfaceController* owner,cocos2d::CCNode* root);
     void update(float dt);
     void setEditing(bool value) {
-        editing=value;selectedKey.clear();draggingKey.clear();
+        if (!value) {commitTransform();persist();}
+        if (value) {scan();if (!scope.lock().data()) return;}
+        editing=value;selectedKey.clear();draggingKey.clear();transforming=false;
         if (toolbar) toolbar->setVisible(editing);
-        if (stateLabel) {stateLabel->setString(editing?"LAYOUT EDITOR ON":"INTERFACE STUDIO");stateLabel->setVisible(editing);}
+        if (stateLabel) stateLabel->setVisible(editing);
+        syncToolbar();syncTransform();
         paint();
     }
     bool isEditing() const {return editing;}
@@ -372,7 +440,11 @@ public:
     void toggleEditing(CCObject*) {setEditing(!editing);}
     void pulseTap(CCObject*) {togglePulse();}
     void restoreTap(CCObject*) {restore();}
-    void templatesTap(CCObject*) {TemplatesPopup::open(controller);}
+    void templatesTap(CCObject*) {
+        commitTransform();
+        if (TemplatesPopup::open(controller)) setModal(true);
+    }
+    void setModal(bool value) {modal=value;setVisible(!value);}
     void finishTap(CCObject*) {setEditing(false);}
     void apply(std::vector<LayoutItem> const& values);
     std::vector<LayoutItem> snapshot() const;
@@ -386,11 +458,11 @@ class InterfaceController final : public cocos2d::CCNode {
     void attach() {
         auto current=CCDirector::sharedDirector()->getRunningScene();
         auto old=currentScene.lock();
-        if (!current || old.data()==current) return;
+        if (!current || typeinfo_cast<CCTransitionScene*>(current) || (old.data()==current && overlay.lock().data())) return;
         if (auto previous=overlay.lock();previous.data()) previous->removeFromParentAndCleanup(true);
-        currentScene=WeakRef<cocos2d::CCNode>(current);
         auto child=new InterfaceOverlay;
         if (!child->init(this,current)) {delete child;return;}
+        currentScene=WeakRef<cocos2d::CCNode>(current);
         current->addChild(child,1000000);
         overlay=WeakRef<InterfaceOverlay>(child);
         child->release();
@@ -401,8 +473,17 @@ public:
         if (instance) return;
         auto node=new InterfaceController;
         if (!node->init()) {delete node;return;}
-        instance=node;node->retain();node->schedule(schedule_selector(InterfaceController::update),.12f);
+        instance=node;
+        CCDirector::sharedDirector()->getScheduler()->scheduleSelector(
+            schedule_selector(InterfaceController::update),node,.12f,false);
         node->attach();
+    }
+    static void stop() {
+        auto node=std::exchange(instance,nullptr);
+        if (!node) return;
+        CCDirector::sharedDirector()->getScheduler()->unscheduleSelector(schedule_selector(InterfaceController::update),node);
+        if (auto child=node->overlay.lock();child.data()) child->removeFromParentAndCleanup(true);
+        node->release();
     }
     static bool toggleEditor() {
         if (!instance) start();
@@ -417,21 +498,38 @@ public:
     InterfaceOverlay* current() {auto value=overlay.lock();return value.data();}
 };
 
-std::string InterfaceOverlay::screenOf(cocos2d::CCNode* root) {
-    std::function<std::string(cocos2d::CCNode*)> visit;
-    visit=[&](cocos2d::CCNode* node) -> std::string {
-        if (!node) return {};
-        if (typeinfo_cast<MenuLayer*>(node)) return "main-menu";
-        if (typeinfo_cast<PauseLayer*>(node)) return "game-pause";
-        if (typeinfo_cast<EditorPauseLayer*>(node)) return "editor-pause";
-        if (typeinfo_cast<LevelEditorLayer*>(node)) return "level-editor";
-        auto children=node->getChildren();
-        for (unsigned i=0;children && i<children->count();++i)
-            if (auto child=typeinfo_cast<cocos2d::CCNode*>(children->objectAtIndex(i))) if (auto found=visit(child);!found.empty()) return found;
+std::pair<CCNode*,std::string> InterfaceOverlay::resolve(CCNode* root) {
+    CCNode* base=nullptr;
+    for (auto children=root->getChildren();children && children->count();) {
+        for (unsigned i=children->count();i>0;--i) {
+            auto node=typeinfo_cast<CCLayer*>(children->objectAtIndex(i-1));
+            if (!node || !node->isVisible() || typeinfo_cast<FLAlertLayer*>(node)) continue;
+            if (!base) base=node;
+            if (typeinfo_cast<MenuLayer*>(node)) base=node;
+        }
+        break;
+    }
+    auto pause=[&](auto&& self,CCNode* parent,unsigned depth)->std::pair<CCNode*,std::string> {
+        if (!parent || !parent->isVisible()) return {};
+        if (typeinfo_cast<PauseLayer*>(parent)) return {parent,"game-pause"};
+        if (typeinfo_cast<EditorPauseLayer*>(parent)) return {parent,"editor-pause"};
+        if (!depth) return {};
+        auto children=parent->getChildren();
+        for (unsigned i=children?children->count():0;i>0;--i) {
+            auto child=typeinfo_cast<CCLayer*>(children->objectAtIndex(i-1));
+            if (!child || child->getID().starts_with("akiomae.interface-studio/")) continue;
+            auto found=self(self,child,depth-1);
+            if (found.first) return found;
+        }
         return {};
     };
-    if (auto known=visit(root);!known.empty()) return known;
-    return "scene-layout";
+    if (auto result=pause(pause,root,3);result.first) return result;
+    if (typeinfo_cast<PlayLayer*>(base)) return {nullptr,"gameplay"};
+    if (typeinfo_cast<MenuLayer*>(base)) return {base,"main-menu"};
+    if (auto level=typeinfo_cast<LevelEditorLayer*>(base);level && level->m_editorUI)
+        return {level->m_editorUI,"level-editor"};
+    if (base) return {base,fmt::format("menu:{}",typeid(*base).name())};
+    return {root,"scene:root"};
 }
 
 bool InterfaceOverlay::init(InterfaceController* owner,cocos2d::CCNode* root) {
@@ -440,89 +538,272 @@ bool InterfaceOverlay::init(InterfaceController* owner,cocos2d::CCNode* root) {
     setContentSize(CCDirector::sharedDirector()->getWinSize());
     marks=CCDrawNode::create();addChild(marks,100);
     buildToolbar();
-    screenName=screenOf(root);scan();schedule(schedule_selector(InterfaceOverlay::update),1.f/30.f);
+    buildTransform();scan();schedule(schedule_selector(InterfaceOverlay::update),1.f/30.f);
     return true;
 }
 
 void InterfaceOverlay::buildToolbar() {
     auto size=CCDirector::sharedDirector()->getWinSize();
-    toolbar=CCMenu::create();toolbar->setPosition({0,0});toolbar->setID("akiomae.interface-studio/toolbar");addChild(toolbar,200);
-    auto add=[&](char const* text,float fraction,SEL_MenuHandler handler) {
-        if (auto item=button(text,this,handler,.48f)) {item->setPosition({std::clamp(size.width*fraction,40.f,size.width-40.f),size.height-25.f});toolbar->addChild(item);}
-    };
-    add("Editar",.12f,menu_selector(InterfaceOverlay::toggleEditing));
-    add("Pulso",.30f,menu_selector(InterfaceOverlay::pulseTap));
-    add("Plantillas",.50f,menu_selector(InterfaceOverlay::templatesTap));
-    add("Restaurar",.72f,menu_selector(InterfaceOverlay::restoreTap));
-    add("Listo",.89f,menu_selector(InterfaceOverlay::finishTap));
+    float scale=std::min(1.f,(size.width-12.f)/366.f);
+    auto left=(size.width-366.f*scale)/2.f;
+    auto top=size.height-6.f-47.f*scale;
+    toolbar=CCMenu::create();toolbar->setPosition({left,top});toolbar->setScale(scale);
+    toolbar->setID("akiomae.interface-studio/toolbar");addChild(toolbar,200);
+    auto backdrop=CCDrawNode::create();toolbar->addChild(backdrop,-1);
+    plate(backdrop,366,47,ccc4f(.095f,.074f,.154f,.97f),ccc4f(.46f,.36f,.63f,1.f));
+    toolbarRect=CCRectMake(left,top,366.f*scale,47.f*scale);
+    chip(toolbar,this,menu_selector(InterfaceOverlay::filterTap),"Todo",{31,14},51,18,&filterLabel);
+    chip(toolbar,this,menu_selector(InterfaceOverlay::pulseTap),"Pulso",{87,14},52,18,&pulseLabel);
+    chip(toolbar,this,menu_selector(InterfaceOverlay::transformTap),"Transformar",{154,14},76,18,&transformLabel);
+    chip(toolbar,this,menu_selector(InterfaceOverlay::templatesTap),"Plantillas",{225,14},59,18);
+    chip(toolbar,this,menu_selector(InterfaceOverlay::restoreTap),"Restaurar",{287,14},58,18);
+    chip(toolbar,this,menu_selector(InterfaceOverlay::finishTap),"Listo",{340,14},40,18);
     toolbar->setVisible(false);
     stateLabel=CCLabelTTF::create("INTERFACE STUDIO","Arial",9.f);
-    if (stateLabel) {stateLabel->setAnchorPoint({0,1});stateLabel->setPosition({15,size.height-42});stateLabel->setColor({194,166,255});addChild(stateLabel,201);stateLabel->setVisible(false);}
+    if (stateLabel) {
+        stateLabel->setAnchorPoint({0,.5f});stateLabel->setPosition({11,34});stateLabel->setColor({200,177,248});
+        toolbar->addChild(stateLabel,201);
+    }
+}
+
+void InterfaceOverlay::buildTransform() {
+    auto view=CCDirector::sharedDirector()->getWinSize();
+    float scale=std::min(1.f,(view.width-12.f)/306.f);
+    auto position=CCPoint{(view.width-306.f*scale)*.5f,7.f};
+    transformRect=CCRectMake(position.x,position.y,306.f*scale,76.f*scale);
+    transformPanel=CCNode::create();transformPanel->setPosition(position);transformPanel->setScale(scale);
+    addChild(transformPanel,210);
+    auto background=CCDrawNode::create();transformPanel->addChild(background);
+    plate(background,306,76,ccc4f(.095f,.074f,.154f,.98f),ccc4f(.46f,.36f,.63f,1.f));
+    auto label=[&](char const* text,float x,float y) {
+        auto node=CCLabelTTF::create(text,"Arial",9.f);node->setPosition({x,y});node->setColor({213,193,249});
+        transformPanel->addChild(node);
+    };
+    label("Ancho (%)",54,63);label("Alto (%)",152,63);label("Giro (grados)",251,63);
+    auto field=[&](float x) {
+        auto input=TextInput::create(85,"0","chatFont.fnt");
+        input->setScale(.84f);input->setFilter("-0123456789.,");input->setMaxCharCount(8);
+        input->setPosition({x,43});transformPanel->addChild(input,1);
+        input->setCallback([this](std::string const&){fieldsChanged=true;});
+        return input;
+    };
+    width=field(54);height=field(152);angle=field(251);
+    auto menu=CCMenu::create();menu->setPosition({0,0});transformPanel->addChild(menu,2);
+    chip(menu,this,menu_selector(InterfaceOverlay::resetSelectedTap),"Restaurar elemento",{82,15},143,18);
+    chip(menu,this,menu_selector(InterfaceOverlay::transformTap),"Aplicar / cerrar",{226,15},130,18);
+    transformPanel->setVisible(false);
+}
+
+void InterfaceOverlay::syncToolbar() {
+    auto target=find(selectedKey);
+    auto stored=layout.find(selectedKey);
+    if (stateLabel) stateLabel->setString(!target?"INTERFACE STUDIO   /   SELECCIONA PARA EDITAR":
+        target->text?"TEXTO SELECCIONADO   /   ARRASTRA PARA MOVER":
+        target->title?"TITULO SELECCIONADO   /   ARRASTRA PARA MOVER":"BOTON SELECCIONADO   /   ARRASTRA PARA MOVER");
+    if (filterLabel) filterLabel->setString(filter==0?"Todo":filter==1?"Botones":"Textos");
+    if (pulseLabel) pulseLabel->setString(stored!=layout.end() && stored->second.pulse?"Pulso ON":"Pulso");
+    if (transformLabel) transformLabel->setString(transforming?"Transformar *":"Transformar");
+}
+
+void InterfaceOverlay::syncTransform() {
+    if (!transformPanel) return;
+    auto item=find(selectedKey);
+    auto node=item?item->node.lock():Ref<CCNode>{};
+    auto show=editing && transforming && node.data();
+    transformPanel->setVisible(show);
+    if (!show) return;
+    auto stored=layout.find(item->key);
+    auto baseX=stored==layout.end()?node->getScaleX():stored->second.sx;
+    auto baseY=stored==layout.end()?node->getScaleY():stored->second.sy;
+    auto rotation=stored==layout.end() || !stored->second.rotated?node->getRotationX():stored->second.rx;
+    width->setString(fmt::format("{:.1f}",std::abs(baseX)*100.f/std::max(.001f,std::abs(item->originalX))).c_str());
+    height->setString(fmt::format("{:.1f}",std::abs(baseY)*100.f/std::max(.001f,std::abs(item->originalY))).c_str());
+    angle->setString(fmt::format("{:.1f}",rotation).c_str());
+    fieldsChanged=false;
+}
+
+void InterfaceOverlay::commitTransform() {
+    if (!transforming || !fieldsChanged) return;
+    fieldsChanged=false;
+    auto item=find(selectedKey);
+    if (!item || !item->node.lock().data()) return;
+    auto parse=[](TextInput* input,float fallback,float min,float max) {
+        auto text=std::string(input->getString());
+        std::ranges::replace(text,',','.');
+        float value=0.f;
+        auto result=std::from_chars(text.data(),text.data()+text.size(),value);
+        return result.ec==std::errc{} && result.ptr==text.data()+text.size() && std::isfinite(value)?
+            std::clamp(value,min,max):fallback;
+    };
+    auto& row=edit(*item);
+    auto baseX=std::max(.001f,std::abs(item->originalX)),baseY=std::max(.001f,std::abs(item->originalY));
+    row.sx=std::copysign(parse(width,std::abs(row.sx)*100.f/baseX,5.f,800.f)*.01f*baseX,row.sx);
+    row.sy=std::copysign(parse(height,std::abs(row.sy)*100.f/baseY,5.f,800.f)*.01f*baseY,row.sy);
+    auto rotation=parse(angle,row.rotated?row.rx:item->originalRX,-360.f,360.f);
+    if (std::abs(rotation-(row.rotated?row.rx:item->originalRX))>.0001f) {
+        row.rx=row.ry=rotation;row.rotated=true;
+    }
+    dirty=true;render(*item);persist();paint();
+}
+
+void InterfaceOverlay::transformTap(CCObject*) {
+    if (!find(selectedKey)) {
+        Notification::create("Selecciona un elemento para transformarlo.",NotificationIcon::Info,2.f)->show();return;
+    }
+    commitTransform();transforming=!transforming;syncTransform();syncToolbar();paint();
+}
+
+void InterfaceOverlay::resetSelectedTap(CCObject*) {
+    fieldsChanged=false;
+    if (auto item=find(selectedKey)) {
+        restoreNode(*item);layout.erase(item->key);dirty=true;
+        persist();syncTransform();syncToolbar();paint();
+    }
+}
+
+void InterfaceOverlay::filterTap(CCObject*) {
+    commitTransform();filter=(filter+1)%3;
+    if (auto item=find(selectedKey);!item || !visible(*item)) {
+        selectedKey.clear();transforming=false;syncTransform();
+    }
+    syncToolbar();paint();
+}
+
+void InterfaceOverlay::restoreNode(Target const& item) {
+    if (auto node=item.node.lock();node.data()) {
+        node->setPosition(item.original);
+        node->setScaleX(item.originalX);node->setScaleY(item.originalY);
+        node->setRotationX(item.originalRX);node->setRotationY(item.originalRY);
+    }
+}
+
+LayoutItem& InterfaceOverlay::edit(Target const& item) {
+    if (auto found=layout.find(item.key);found!=layout.end()) return found->second;
+    auto node=item.node.lock();
+    return layout.emplace(item.key,LayoutItem{item.key,node->getPositionX(),node->getPositionY(),
+        node->getScaleX(),node->getScaleY(),false,node->getRotationX(),node->getRotationY(),true}).first->second;
+}
+
+void InterfaceOverlay::render(Target const& item,float pulse) {
+    auto found=layout.find(item.key);
+    if (found==layout.end()) return;
+    auto node=item.node.lock();
+    if (!node.data()) return;
+    auto const& value=found->second;
+    if (!node->getPosition().equals({value.x,value.y})) node->setPosition({value.x,value.y});
+    auto scale=value.pulse && draggingKey!=item.key && !(transforming && selectedKey==item.key)?pulse:1.f;
+    if (std::abs(node->getScaleX()-value.sx*scale)>.0001f) node->setScaleX(value.sx*scale);
+    if (std::abs(node->getScaleY()-value.sy*scale)>.0001f) node->setScaleY(value.sy*scale);
+    if (value.rotated) {
+        if (node->getRotationX()!=value.rx) node->setRotationX(value.rx);
+        if (node->getRotationY()!=value.ry) node->setRotationY(value.ry);
+    }
 }
 
 void InterfaceOverlay::scan() {
-    auto root=scene.lock();if (!root.data()) return;
-    screenName=screenOf(root.data());
-    std::vector<Target> found;gather(root.data(),root.data(),found);
-    auto saved=DataStore::screen(screenName);
-    std::unordered_map<std::string,LayoutItem> byKey;
-    for (auto const& row:saved) byKey.emplace(row.key,row);
+    auto root=scene.lock();if (!root.data() || modal) return;
+    auto [parent,name]=resolve(root.data());
+    if (scope.lock().data()!=parent || screenName!=name) {
+        if (editing) commitTransform();
+        if (dirty) persist();
+        for (auto const& item:targets) if (layout.contains(item.key)) restoreNode(item);
+        targets.clear();layout.clear();selectedKey.clear();draggingKey.clear();
+        transforming=false;fieldsChanged=false;dirty=false;
+        scope=WeakRef<CCNode>(parent);screenName=std::move(name);
+        auto stored=DataStore::screen(screenName);
+        for (auto& row:stored) {auto key=row.key;layout.insert_or_assign(std::move(key),std::move(row));}
+        syncToolbar();syncTransform();
+    }
+    std::unordered_map<CCNode*,Target const*> byNode;
+    for (auto const& item:targets) if (auto node=item.node.lock()) byNode.emplace(node.data(),&item);
+    std::vector<Target> found;gather(parent,parent,found);
     for (auto& item:found) {
         auto node=item.node.lock();if (!node.data()) continue;
-        auto old=std::ranges::find_if(targets,[&](auto const& previous){return previous.key==item.key;});
-        if (old!=targets.end()) {
+        if (auto prior=byNode.find(node.data());prior!=byNode.end()) {
+            auto old=prior->second;
             item.original=old->original;item.originalX=old->originalX;item.originalY=old->originalY;
-            item.pulse=old->pulse;item.managed=old->managed;item.lastX=old->lastX;item.lastY=old->lastY;
+            item.originalRX=old->originalRX;item.originalRY=old->originalRY;
+            if (auto entry=layout.find(old->key);old->key!=item.key && entry!=layout.end() && !layout.contains(item.key)) {
+                auto translated=entry->second;layout.erase(entry);translated.key=item.key;
+                layout.emplace(item.key,std::move(translated));dirty=true;
+            }
+            if (selectedKey==old->key) selectedKey=item.key;
+            if (draggingKey==old->key) draggingKey=item.key;
+            byNode.erase(prior);
         } else {
             item.original=node->getPosition();item.originalX=node->getScaleX();item.originalY=node->getScaleY();
-            if (auto stored=byKey.find(item.key);stored!=byKey.end()) {
-                node->setPosition({stored->second.x,stored->second.y});node->setScaleX(stored->second.sx);node->setScaleY(stored->second.sy);
-                item.pulse=stored->second.pulse;item.managed=true;item.lastX=stored->second.sx;item.lastY=stored->second.sy;
+            item.originalRX=node->getRotationX();item.originalRY=node->getRotationY();
+            if (!layout.contains(item.key) && !item.text) {
+                auto legacy=layout.find(pathKey(root.data(),node.data(),true));
+                if (legacy!=layout.end()) {
+                    auto patch=legacy->second;
+                    layout.erase(legacy);patch.key=item.key;
+                    if (patch.pulse || patch.x!=item.original.x || patch.y!=item.original.y ||
+                        patch.sx!=item.originalX || patch.sy!=item.originalY) layout.emplace(item.key,std::move(patch));
+                    dirty=true;
+                }
             }
         }
     }
+    for (auto const& [node,old]:byNode) if (layout.contains(old->key)) restoreNode(*old);
     targets=std::move(found);
-    if (!selectedKey.empty() && !find(selectedKey)) selectedKey.clear();
-    paint();
+    if (!selectedKey.empty() && !find(selectedKey)) {
+        selectedKey.clear();draggingKey.clear();transforming=false;fieldsChanged=false;syncTransform();syncToolbar();
+    }
+    if (dirty && !editing) persist();
+    if (editing) paint();
+}
+
+std::array<CCPoint,4> InterfaceOverlay::corners(CCNode* node) {
+    auto s=node->getContentSize();
+    return {node->convertToWorldSpace({0,0}),node->convertToWorldSpace({s.width,0}),
+        node->convertToWorldSpace({s.width,s.height}),node->convertToWorldSpace({0,s.height})};
 }
 
 void InterfaceOverlay::paint() {
     if (!marks) return;
     marks->clear();
-    if (!editing) return;
-    auto root=scene.lock();if (!root.data()) return;
-    auto convert=[&](CCPoint point){return convertToNodeSpace(point);};
+    if (!editing || modal) return;
     for (auto const& target:targets) {
+        if (!visible(target)) continue;
         auto node=target.node.lock();if (!node.data() || !node->getParent()) continue;
-        auto center=node->getParent()->convertToWorldSpace(node->getPosition());
-        auto content=node->getContentSize();
-        auto sx=std::max(.2f,std::abs(node->getScaleX())),sy=std::max(.2f,std::abs(node->getScaleY()));
-        auto halfW=std::max(8.f,content.width*sx*.5f),halfH=std::max(8.f,content.height*sy*.5f);
-        auto a=convert({center.x-halfW,center.y-halfH}),b=convert({center.x+halfW,center.y+halfH});
-        auto color=target.key==selectedKey?ccc4f(.76f,.56f,1.f,.96f):target.pulse?ccc4f(.35f,.9f,.83f,.88f):ccc4f(.9f,.88f,1.f,.58f);
-        marks->drawSegment({a.x,a.y},{b.x,a.y},1.25f,color);
-        marks->drawSegment({b.x,a.y},{b.x,b.y},1.25f,color);
-        marks->drawSegment({b.x,b.y},{a.x,b.y},1.25f,color);
-        marks->drawSegment({a.x,b.y},{a.x,a.y},1.25f,color);
+        auto bounds=corners(node.data());
+        for (auto& point:bounds) point=convertToNodeSpace(point);
+        auto stored=layout.find(target.key);
+        bool selected=target.key==selectedKey;
+        auto color=selected?ccc4f(.81f,.66f,1.f,.98f):stored!=layout.end() && stored->second.pulse?
+            ccc4f(.45f,.94f,.83f,.77f):ccc4f(.82f,.79f,1.f,.34f);
+        for (unsigned i=0;i<bounds.size();++i) {
+            marks->drawSegment(bounds[i],bounds[(i+1)%bounds.size()],selected?.85f:.38f,color);
+            if (selected && transforming) marks->drawDot(bounds[i],2.f,color);
+        }
     }
 }
 
 bool InterfaceOverlay::touchBegan(cocos2d::CCTouch* touch,cocos2d::CCEvent*) {
-    if (!editing || !touch || !scene.lock().data()) return false;
+    if (!editing || modal || !touch || !scene.lock().data()) return false;
     auto world=touch->getLocation();
-    auto size=CCDirector::sharedDirector()->getWinSize();
-    if (world.y>size.height-56.f && world.x<470.f) return false;
+    auto overlayPoint=convertToNodeSpace(world);
+    if (toolbarRect.containsPoint(overlayPoint) ||
+        (transformPanel && transformPanel->isVisible() && transformRect.containsPoint(overlayPoint))) return false;
     for (auto it=targets.rbegin();it!=targets.rend();++it) {
+        if (!visible(*it)) continue;
         auto node=it->node.lock();if (!node.data() || !node->getParent()) continue;
-        auto center=node->getParent()->convertToWorldSpace(node->getPosition());
+        if (it->text && !filter) {
+            bool belongsToButton=false;
+            for (auto p=node->getParent();p;p=p->getParent())
+                if (typeinfo_cast<CCMenuItem*>(p)) {belongsToButton=true;break;}
+            if (belongsToButton) continue;
+        }
+        auto point=node->convertToNodeSpace(world);
         auto content=node->getContentSize();
-        auto w=std::max(22.f,content.width*std::abs(node->getScaleX())),h=std::max(22.f,content.height*std::abs(node->getScaleY()));
-        CCRect bounds=CCRectMake(center.x-w*.5f,center.y-h*.5f,w,h);
-        if (!bounds.containsPoint(world)) continue;
+        if (content.width<=0.f || content.height<=0.f || !CCRectMake(0,0,content.width,content.height).containsPoint(point))
+            continue;
+        commitTransform();
         selectedKey=it->key;draggingKey=it->key;
         auto local=node->getParent()->convertToNodeSpace(world);
         dragOffset.x=node->getPositionX()-local.x;dragOffset.y=node->getPositionY()-local.y;
-        paint();return true;
+        syncToolbar();syncTransform();paint();return true;
     }
     return false;
 }
@@ -531,8 +812,9 @@ void InterfaceOverlay::touchMoved(cocos2d::CCTouch* touch,cocos2d::CCEvent*) {
     if (draggingKey.empty() || !touch) return;
     auto target=find(draggingKey);auto node=target?target->node.lock():Ref<cocos2d::CCNode>{};
     if (!node.data() || !node->getParent()) return;
-    auto local=node->getParent()->convertToNodeSpace(touch->getLocation());
-    node->setPosition(local+dragOffset);target->managed=true;paint();
+    auto local=node->getParent()->convertToNodeSpace(touch->getLocation())+dragOffset;
+    auto& row=edit(*target);row.x=local.x;row.y=local.y;dirty=true;
+    render(*target);paint();
 }
 
 void InterfaceOverlay::touchEnded(cocos2d::CCTouch*,cocos2d::CCEvent*) {
@@ -541,63 +823,80 @@ void InterfaceOverlay::touchEnded(cocos2d::CCTouch*,cocos2d::CCEvent*) {
 }
 
 void InterfaceOverlay::persist() {
-    std::vector<LayoutItem> values;
-    for (auto& target:targets) if (auto node=target.node.lock();node.data()) {
-        target.managed=true;
-        values.push_back({target.key,node->getPositionX(),node->getPositionY(),target.pulse?target.originalX:node->getScaleX(),target.pulse?target.originalY:node->getScaleY(),target.pulse});
-    }
-    DataStore::saveScreen(screenName,values);
+    if (!dirty) return;
+    dirty=!DataStore::saveScreen(screenName,snapshot());
+    if (dirty) Notification::create("No se pudo guardar la interfaz en disco.",NotificationIcon::Warning,3.f)->show();
 }
 
 std::vector<LayoutItem> InterfaceOverlay::snapshot() const {
     std::vector<LayoutItem> values;
-    for (auto const& target:targets) if (auto node=target.node.lock();node.data())
-        values.push_back({target.key,node->getPositionX(),node->getPositionY(),target.pulse?target.originalX:node->getScaleX(),target.pulse?target.originalY:node->getScaleY(),target.pulse});
+    values.reserve(layout.size());
+    for (auto const& [key,value]:layout) values.push_back(value);
+    std::ranges::sort(values,{},&LayoutItem::key);
     return values;
 }
 
 void InterfaceOverlay::apply(std::vector<LayoutItem> const& values) {
-    for (auto const& value:values) if (auto target=find(value.key);target) if (auto node=target->node.lock();node.data()) {
-        node->setPosition({value.x,value.y});node->setScaleX(value.sx);node->setScaleY(value.sy);
-        target->pulse=value.pulse;target->managed=true;target->lastX=value.sx;target->lastY=value.sy;
+    fieldsChanged=false;
+    for (auto const& target:targets) if (layout.contains(target.key)) restoreNode(target);
+    layout.clear();
+    for (auto const& value:values) layout.insert_or_assign(value.key,value);
+    if (auto root=scene.lock()) for (auto const& item:targets) {
+        if (auto node=item.node.lock();node.data() && !layout.contains(item.key) && !item.text) {
+            auto alias=layout.find(pathKey(root.data(),node.data(),true));
+            if (alias==layout.end()) continue;
+            auto value=alias->second;layout.erase(alias);value.key=item.key;
+            layout.emplace(item.key,std::move(value));
+        }
     }
-    selectedKey.clear();persist();paint();
+    scan();
+    for (auto const& target:targets) render(target);
+    dirty=true;selectedKey.clear();transforming=false;syncToolbar();syncTransform();persist();paint();
 }
 
 void InterfaceOverlay::togglePulse() {
+    commitTransform();
     auto target=find(selectedKey);
-    if (!target) {Notification::create("Selecciona un control en modo Editar para activar su pulso.",NotificationIcon::Info,2.5f)->show();return;}
-    target->pulse=!target->pulse;
-    if (!target->pulse) if (auto node=target->node.lock();node.data()) {node->setScaleX(target->originalX);node->setScaleY(target->originalY);target->lastX=target->originalX;target->lastY=target->originalY;}
-    persist();paint();
+    if (!target || !target->node.lock().data()) {
+        Notification::create("Selecciona un boton o texto para activar su pulso.",NotificationIcon::Info,2.5f)->show();
+        return;
+    }
+    auto& row=edit(*target);row.pulse=!row.pulse;dirty=true;
+    persist();syncToolbar();paint();
 }
 
 void InterfaceOverlay::restore() {
-    for (auto& target:targets) if (auto node=target.node.lock();node.data()) {
-        node->setPosition(target.original);node->setScaleX(target.originalX);node->setScaleY(target.originalY);target.pulse=false;target.managed=false;
-    }
-    selectedKey.clear();persist();paint();
-    Notification::create("Se restauró la posición original de los controles visibles.",NotificationIcon::Success,2.5f)->show();
+    fieldsChanged=false;
+    for (auto const& target:targets) if (layout.contains(target.key)) restoreNode(target);
+    layout.clear();dirty=true;
+    selectedKey.clear();draggingKey.clear();transforming=false;
+    syncToolbar();syncTransform();persist();paint();
+    Notification::create("Se restauro la interfaz original de esta pantalla.",NotificationIcon::Success,2.5f)->show();
 }
 
 void InterfaceOverlay::update(float dt) {
-    scanClock+=dt;meterClock+=dt;
-    if (scanClock>=.45f) {scanClock=0.f;scan();}
-    if (meterClock>=.025f) {meterClock=0.f;signal=meter.peak();quietClock=signal>.0005f?0.f:quietClock+dt;}
-    if (meter.empty() || quietClock>1.1f) {meter.refresh();quietClock=0.f;}
-    float strength=float(Mod::get()->getSettingValue<int64_t>("pulse-strength"))*.01f;
-    float sensitivity=float(Mod::get()->getSettingValue<int64_t>("pulse-sensitivity"))*.01f;
-    auto scale=beat.advance(signal,dt,strength,sensitivity);
-    bool changed=false;
-    for (auto& target:targets) {
-        auto node=target.node.lock();if (!node.data() || !target.pulse) continue;
-        auto x=node->getScaleX(),y=node->getScaleY();
-        if (!target.managed || std::abs(x-target.lastX)>.002f) target.originalX=x;
-        if (!target.managed || std::abs(y-target.lastY)>.002f) target.originalY=y;
-        target.lastX=target.originalX*scale;target.lastY=target.originalY*scale;
-        node->setScaleX(target.lastX);node->setScaleY(target.lastY);target.managed=true;changed=true;
+    scanClock+=dt;
+    if (scanClock>=.30f) {scanClock=0.f;scan();}
+    bool pulsing=false;
+    for (auto const& target:targets) {
+        auto found=layout.find(target.key);
+        pulsing|=found!=layout.end() && found->second.pulse;
     }
-    if (changed) paint();
+    float scale=1.f;
+    if (pulsing) {
+        auto signal=meter.peak();
+        refreshMeter-=dt;
+        if (refreshMeter<=0.f && (meter.empty() || signal<.0005f)) {meter.refresh();refreshMeter=1.5f;}
+        float strength=float(Mod::get()->getSettingValue<int64_t>("pulse-strength"))*.01f;
+        float sensitivity=float(Mod::get()->getSettingValue<int64_t>("pulse-sensitivity"))*.01f;
+        scale=beat.advance(signal,dt,strength,sensitivity);
+    } else {
+        refreshMeter=0.f;
+        if (!meter.empty()) meter.reset();
+        beat.advance(0.f,dt,0.f,.65f);
+    }
+    for (auto const& target:targets) render(target,scale);
+    if (editing) paint();
 }
 
 bool TemplatesPopup::init(InterfaceController* owner) {
@@ -609,12 +908,11 @@ bool TemplatesPopup::init(InterfaceController* owner) {
     draw->drawPolygon(corners.data(),4,ccc4f(.075f,.06f,.11f,.98f),1.f,ccc4f(.45f,.36f,.59f,1.f));
     auto title=CCLabelTTF::create("INTERFACE TEMPLATES","Arial",17.f);title->setPosition({195,255});m_mainLayer->addChild(title);
     nameField=TextInput::create(186,"Template name","chatFont.fnt");nameField->setPosition({106,221});nameField->setMaxCharCount(36);m_mainLayer->addChild(nameField);
-    auto save=CCMenuItemSpriteExtra::create(ButtonSprite::create("Save current","goldFont.fnt","GJ_button_01.png",.55f),this,menu_selector(TemplatesPopup::saveTap));
-    save->setPosition({296,221});m_buttonMenu->addChild(save);
+    chip(m_buttonMenu,this,menu_selector(TemplatesPopup::saveTap),"Guardar actual",{296,221},138,21);
     for (std::size_t i=0;i<rows.size();++i) {
-        rows[i]=CCMenuItemSpriteExtra::create(ButtonSprite::create("","goldFont.fnt","GJ_button_04.png",.48f),this,menu_selector(TemplatesPopup::pickTap));
-        rows[i]->setTag(static_cast<int>(i));rows[i]->setPosition({195,184.f-28.f*float(i)});m_buttonMenu->addChild(rows[i]);
-        rowLabels[i]=CCLabelTTF::create("","Arial",9.f);rowLabels[i]->setPosition({195,184.f-28.f*float(i)});m_mainLayer->addChild(rowLabels[i],5);
+        rows[i]=chip(m_buttonMenu,this,menu_selector(TemplatesPopup::pickTap),"",
+            {195,184.f-28.f*float(i)},350,22,&rowLabels[i]);
+        rows[i]->setTag(static_cast<int>(i));
     }
     auto previous=CCMenuItemSpriteExtra::create(ButtonSprite::create("<","goldFont.fnt","GJ_button_04.png",.48f),this,menu_selector(TemplatesPopup::prevTap));
     previous->setPosition({113,43});m_buttonMenu->addChild(previous);
@@ -626,6 +924,12 @@ bool TemplatesPopup::init(InterfaceController* owner) {
     close->setPosition({72,43});m_buttonMenu->addChild(close);
     status=CCLabelTTF::create("Templates are stored on this device.","Arial",9.f);status->setPosition({195,18});m_mainLayer->addChild(status);
     refresh();return true;
+}
+
+void TemplatesPopup::onExit() {
+    auto active=InterfaceController::get();
+    if (auto current=active?active->current():nullptr) current->setModal(false);
+    Popup::onExit();
 }
 
 void TemplatesPopup::refresh() {
@@ -680,4 +984,8 @@ $on_mod(Loaded) {
             return interface_studio::InterfaceController::toggleEditor();
         });
     });
+}
+
+$on_game(Exiting) {
+    interface_studio::InterfaceController::stop();
 }
