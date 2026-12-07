@@ -21,6 +21,7 @@
 #include <memory>
 #include <ranges>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <typeinfo>
@@ -29,6 +30,12 @@
 using namespace geode::prelude;
 
 namespace interface_studio {
+
+static bool isStudioNode(cocos2d::CCNode* node) {
+    auto const& id=node->getID();
+    constexpr std::string_view prefix="akiomae.interface-studio/";
+    return id.size()>=prefix.size() && std::string_view(id.data(),prefix.size())==prefix;
+}
 static void plate(CCDrawNode* draw,float w,float h,ccColor4F fill,ccColor4F border) {
     CCPoint shape[]={{0,5},{5,0},{w-5,0},{w,5},{w,h-5},{w-5,h},{5,h},{0,h-5}};
     draw->drawPolygon(shape,8,fill,.5f,border);
@@ -369,7 +376,7 @@ class InterfaceOverlay final : public cocos2d::CCNode, public cocos2d::CCTouchDe
     }
     static void gather(cocos2d::CCNode* root,cocos2d::CCNode* node,std::vector<Target>& found,unsigned depth=0) {
         if (!node || !node->isVisible() || depth>18 || found.size()>=700) return;
-        if (node->getID().starts_with("akiomae.interface-studio/") || typeinfo_cast<CCTextInputNode*>(node)) return;
+        if (isStudioNode(node) || typeinfo_cast<CCTextInputNode*>(node)) return;
         auto text=typeinfo_cast<CCLabelBMFont*>(node) || typeinfo_cast<CCLabelTTF*>(node) || typeinfo_cast<CCLabelAtlas*>(node);
         auto title=!text && titleSprite(node);
         if (typeinfo_cast<CCMenuItem*>(node) || text || title) {
@@ -517,7 +524,7 @@ std::pair<CCNode*,std::string> InterfaceOverlay::resolve(CCNode* root) {
         auto children=parent->getChildren();
         for (unsigned i=children?children->count():0;i>0;--i) {
             auto child=typeinfo_cast<CCLayer*>(children->objectAtIndex(i-1));
-            if (!child || child->getID().starts_with("akiomae.interface-studio/")) continue;
+            if (!child || isStudioNode(child)) continue;
             auto found=self(self,child,depth-1);
             if (found.first) return found;
         }
